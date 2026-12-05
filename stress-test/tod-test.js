@@ -28,12 +28,13 @@
  *  --direction         AB 或 BA（預設 AB）
  */
 require("dotenv").config({ path: __dirname + "/../oracle/.env" });
-const { Web3 }        = require("web3");
+const { ethers }      = require("ethers");
 const TodReportGenerator = require("./tod-report-generator");
 const { CHAINS }          = require("../lib/chains");
 const { loadContract }    = require("../lib/contractArtifact");
 const { parseArgs }       = require("../lib/cliArgs");
-const { spearman } = require("../lib/statsUtils");
+const { spearman, groupBy } = require("../lib/statsUtils");
+const { createProvider, sendCall, parseLogs } = require("../lib/rpc");
 
 const CHAIN_A_URL = CHAINS.A.rpcUrl;
 const CHAIN_B_URL = CHAINS.B.rpcUrl;
@@ -68,15 +69,16 @@ async function main() {
   const isAB    = DIRECTION !== "BA";
   const srcUrl  = isAB ? CHAIN_A_URL : CHAIN_B_URL;
   const dstUrl  = isAB ? CHAIN_B_URL : CHAIN_A_URL;
-  const srcWeb3 = new Web3(srcUrl);
-  const dstWeb3 = new Web3(dstUrl);
+  const srcProvider = createProvider(srcUrl);
+  const dstProvider = createProvider(dstUrl);
 
   const srcChainCfg = isAB ? CHAINS.A : CHAINS.B;
   const dstChainCfg = isAB ? CHAINS.B : CHAINS.A;
-  const { contract: srcNode } = loadContract(srcWeb3, srcChainCfg.buildPath);
+  const { contract: srcNode } = loadContract(srcProvider, srcChainCfg.buildPath);
 
-  const accounts  = await srcWeb3.eth.getAccounts();
-  const dstAccs   = await dstWeb3.eth.getAccounts();
+  // account[0] 為 Oracle，不用來發單
+  const accounts  = (await srcProvider.send("eth_accounts", [])).slice(1);
+  const dstAccs   = await dstProvider.send("eth_accounts", []);
   // 使用邏輯 ID（與 lib/chains.js 一致），不讀 eth_chainId
   const dstChainId = dstChainCfg.chainId;
 
@@ -106,8 +108,8 @@ async function main() {
       : `Round ${round + 1} / ${ROUNDS}`;
     console.log(`\n[TOD] === ${label} ===`);
 
-    const roundResults = await runRound(round, srcNode, srcWeb3, accounts, dstAccs, dstChainId);
-    allRoundResults.push(...roundResults);
+    const roundResults = await runRound(round, srcNode, srcProvider, accounts, dstAccs, dstChainId);
+    for (const r of roundResults) allRoundResults.push(r);
     const roundOk   = roundResults.filter(r => r.revealStatus === "ok").length;
     const roundFail = roundResults.filter(r => r.revealStatus !== "ok").length;
     successCount += roundOk;
@@ -138,9 +140,9 @@ async function main() {
   process.exit(0);
 }
 
-async function runRound(roundIdx, srcNode, srcWeb3, accounts, dstAccs, dstChainId) {
+async function runRound(roundIdx, srcNode, srcProvider, accounts, dstAccs, dstChainId) {
   const gasPrices  = buildGasPrices(BATCH);
-  const amount     = srcWeb3.utils.toWei(AMOUNT, "ether");
+  const amount     = ethers.parseEther(AMOUNT);
   const recipient  = dstAccs[0];
   const roundStart = Date.now();
 
@@ -149,6 +151,7 @@ async function runRound(roundIdx, srcNode, srcWeb3, accounts, dstAccs, dstChainI
 
   // 依 CONFLICT_RATE 隨機決定每筆是否複用已出現的 sender
   const usedSenders = [];
+  const pool = accounts.slice();
   const txMeta = Array.from({ length: BATCH }, (_, i) => {
     let sender;
     if (usedSenders.length > 0 && Math.random() < CONFLICT_RATE) {
@@ -156,17 +159,18 @@ async function runRound(roundIdx, srcNode, srcWeb3, accounts, dstAccs, dstChainI
       sender = usedSenders[Math.floor(Math.random() * usedSenders.length)];
     } else {
       // 挑一個批次內尚未出現的 sender
-      const fresh = accounts.filter(a => !usedSenders.includes(a));
-      sender = fresh.length > 0
-        ? fresh[Math.floor(Math.random() * fresh.length)]
-        : accounts[Math.floor(Math.random() * accounts.length)];
-      usedSenders.push(sender);
+      if (pool.length > 0) {
+        const k = Math.floor(Math.random() * pool.length);
+        sender = pool[k];
+        pool[k] = pool[pool.length - 1];
+        pool.pop();
+        usedSenders.push(sender);
+      } else {
+        sender = usedSenders[Math.floor(Math.random() * usedSenders.length)];
+      }
     }
-    const salt          = srcWeb3.utils.randomHex(32);
-    const blindedAmount = srcWeb3.utils.soliditySha3(
-      { type: "uint256", value: amount },
-      { type: "bytes32", value: salt }
-    );
+    const salt          = ethers.hexlify(ethers.randomBytes(32));
+    const blindedAmount = ethers.solidityPackedKeccak256(["uint256", "uint256"], [amount, salt]);
     return { i, sender, salt, blindedAmount, gasPrice: gasPrices[i], amount, recipient };
   });
   const conflictCount = BATCH - usedSenders.length;
@@ -175,17 +179,11 @@ async function runRound(roundIdx, srcNode, srcWeb3, accounts, dstAccs, dstChainI
   console.log(`[TOD] Sending ${BATCH} commitOrder simultaneously...`);
   const commitResults = await Promise.all(txMeta.map(async (meta) => {
     try {
-      const tx = await srcNode.methods
-        .commitOrder(meta.blindedAmount, meta.recipient, dstChainId)
-        .send({
-          from:     meta.sender,
-          value:    meta.amount,
-          gas:      200000,
-          gasPrice: meta.gasPrice,
-        });
+      const tx = await sendCall(srcProvider, srcNode, "commitOrder", [meta.blindedAmount, meta.recipient, dstChainId],
+        { from: meta.sender, value: meta.amount, gas: 300000n, gasPrice: BigInt(meta.gasPrice) });
       return {
         ...meta,
-        requestId:    tx.events?.OrderCommitted?.returnValues?.requestId,
+        requestId:    parseLogs(srcNode, tx.logs).find(e => e.name === "OrderCommitted").args.requestId,
         commitTxHash: tx.transactionHash,
         commitBlock:  Number(tx.blockNumber),
         commitTxIndex: Number(tx.transactionIndex),
@@ -202,15 +200,10 @@ async function runRound(roundIdx, srcNode, srcWeb3, accounts, dstAccs, dstChainI
   console.log(`[TOD] Sending ${okCommits.length} revealOrder simultaneously...`);
   const revealResults = await Promise.all(okCommits.map(async (meta) => {
     try {
-      const tx = await srcNode.methods
-        .revealOrder(meta.requestId, meta.amount, meta.salt)
-        .send({
-          from:     meta.sender,
-          gas:      200000,
-          gasPrice: meta.gasPrice,
-        });
+      const tx = await sendCall(srcProvider, srcNode, "revealOrder", [meta.requestId, meta.amount, meta.salt],
+        { from: meta.sender, gas: 200000n, gasPrice: BigInt(meta.gasPrice) });
 
-      const seqNo = tx.events?.OrderRevealed?.returnValues?.seqNo;
+      const seqNo = parseLogs(srcNode, tx.logs).find(e => e.name === "OrderRevealed")?.args.seqNo;
       return {
         ...meta,
         seqNo:         seqNo != null ? Number(seqNo) : null,
@@ -258,7 +251,7 @@ function analyzeOverall(results) {
     ok.map(r => r.seqNo)
   );
   console.log(`Overall Spearman(gasPrice, seqNo) = ${rho.toFixed(4)}`);
-  console.log(`Total analyzed: ${ok.length} transactions across ${new Set(ok.map(r => r.round)).size} rounds`);
+  console.log(`Total analyzed: ${ok.length} transactions across ${groupBy(ok, r => r.round).size} rounds`);
   console.log(Math.abs(rho) < 0.3
     ? "✓ CONCLUSION: AO4C seqNo is independent of gasPrice → TOD protection validated"
     : "⚠ CONCLUSION: Correlation detected, review ordering mechanism"

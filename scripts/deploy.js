@@ -2,7 +2,7 @@
  * deploy.js — 部署兩條鏈的 BridgeNode，並互相設定 peer
  * 用法：npx hardhat run scripts/deploy.js
  */
-const { ethers } = require("hardhat");
+const { ethers } = require("ethers");
 const fs   = require("fs");
 const path = require("path");
 const { CHAINS } = require("../lib/chains");
@@ -48,8 +48,9 @@ async function main() {
   console.log(`[Deploy] Chain B logicalId: ${netIdB}`);
 
   // Oracle 用各鏈的 account[0]
-  const signerA    = await provA.getSigner();
-  const signerB    = await provB.getSigner();
+  const oracleIndex = Number(process.env.ORACLE_ACCOUNT_INDEX || 0);
+  const signerA    = await provA.getSigner(oracleIndex);
+  const signerB    = await provB.getSigner(oracleIndex);
   const oracleAddrA = await signerA.getAddress();
   const oracleAddrB = await signerB.getAddress();
 

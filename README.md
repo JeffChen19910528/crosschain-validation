@@ -12,33 +12,29 @@
 
 | 問題 | 機制 | 實作位置 |
 |------|------|----------|
-| TOD（Transaction Ordering Dependence） | 確定性排序承諾（seqNo = nextSeqNo++，EVM 執行序決定，非礦工）；壓測以隨機 gasPrice（5~200 Gwei，批次內不重複）模擬礦工排序偏好，驗證 seqNo 與 gasPrice 無相關 | `BridgeNode.revealOrder()` / `stress-test/tod-test.js` |
-| Front-Running | Commit-Reveal：Phase 1 只送 `hash(amount+salt)`，Phase 2 才 reveal | `BridgeNode.commitOrder()` / `revealOrder()` |
-| 雙花攻擊（Double Spend） | `processedRequests` mapping + OCC version stamp + AI 語意判斷三層防護 | `BridgeNode.validateAndExecute()` |
-| ACID Isolation | `globalVersion` 序列化點 + `require(globalVersion == expectedVersion)` | `BridgeNode.validateAndExecute()` |
-| 語意層衝突 | Claude Code CLI AI Agent 判斷有序序列中的衝突，回傳 commits/aborts | `oracle/aiConflictAgent.js` |
+| TOD（Transaction Ordering Dependence） | reveal 時依 EVM 執行序遞增賦予 seqNo（**仍受出塊者排序影響**，見[已知限制](SECURITY_AUDIT.md#未修復--剩餘風險)） | `BridgeNode.revealOrder()` |
+| Front-Running | Commit-Reveal；押金可高於實際金額以隱藏金額，reveal 時退還差額 | `commitOrder()` / `revealOrder()` |
+| 雙花 | 每個 sender 的 OCC version + 每筆只能結算 / 放款一次 + 確定性衝突規則 | `BridgeNode` / `oracle/conflictDetector.js` |
+| 資金安全 | 押金與流動性分帳、逾時自行退款、推送失敗改為待領 | `refundExpired()` / `withdrawTo()` |
+| 語意層衝突 | 規則無法判定的案例（雙向等額對沖）交給 Claude Code CLI | `oracle/aiConflictAgent.js` |
 
 ### AO4C 三階段 OCC 演算法
 
 ```
 Phase 1 — Order Commitment
-  使用者呼叫 commitOrder(blindedAmount, recipient, targetChainId)
-  合約記錄承諾，readVersion = globalVersion（OCC read-set stamp）
-  不加任何 mutex，允許高并發
+  commitOrder(blindedAmount, recipient, targetChainId) 並存入押金（>= 實際金額）
+  readVersion = senderVersion[sender]（OCC read-set stamp）
 
-Phase 2 — Reveal & Deterministic Ordering
-  使用者呼叫 revealOrder(requestId, amount, salt)
-  合約驗證 hash(amount+salt) == blindedAmount
-  賦予 seqNo = nextSeqNo++（確定性排序，防 TOD）
-  emit OrderRevealed → Oracle 收到後進入 AI Validation
+Phase 2 — Reveal & Ordering
+  revealOrder(requestId, amount, salt)
+  驗證 hash 且 amount <= 押金，退還差額，賦予 seqNo
 
-Phase 3 — AI Validation & Execution
-  Oracle 帶有序序列呼叫 Claude Code CLI
-  AI Agent 回傳 { commits, aborts }
-  Oracle 呼叫 validateAndExecute(hasConflict, conflictNote, expectedVersion)
-  合約做 version 最後驗證：require(globalVersion == expectedVersion)
-  無衝突 → executeTransfer（目標鏈 ETH transfer），globalVersion++
-  有衝突 → _abort（退款 ETH），emit OrderAborted
+Phase 3 — Validation & Execution（Oracle）
+  批次收集 → 規則偵測 O(n) → 模糊案例送 AI（不阻塞其他交易）
+  來源鏈 validateBatch()：senderVersion 不符或判定衝突 → 退款
+  只有發出 OrderExecuted 的交易 → 目標鏈 executeTransferBatch() 放款
+
+逾時（1 小時）仍未結算 → 使用者呼叫 refundExpired() 取回押金
 ```
 
 ### 架構分層
@@ -48,20 +44,20 @@ Phase 3 — AI Validation & Execution
 │  智能合約層（BridgeNode.sol）                        │
 │  · AO4C 演算法核心，鏈上執行，完全可驗證             │
 │  · 兩條鏈部署同一份合約，雙向對稱                    │
-│  · 三階段 OCC：Commit → Reveal → Validate           │
+│  · 三階段 OCC、批次結算 / 放款、押金分帳            │
 ├─────────────────────────────────────────────────────┤
 │  Oracle 中繼層（oracle/oracle.js）                   │
-│  · 輕量中繼，不做排序不做判斷                        │
-│  · 監聽雙鏈事件 → 呼叫 AI Agent → 帶結果回合約      │
+│  · 規則衝突偵測、批次管線、重試與重啟回補            │
+│  · 以區塊游標輪詢雙鏈事件                            │
 │  · AI 判定結果寫入 logs/ai-decisions.jsonl           │
 ├─────────────────────────────────────────────────────┤
 │  AI Agent 層（oracle/aiConflictAgent.js）            │
 │  · Claude Code CLI（月訂閱）                         │
-│  · 接收有序序列，判斷語意層衝突                      │
+│  · 只審查規則無法判定的模糊案例                      │
 │  · 回傳 { commits: [...], aborts: [{id, note}] }     │
 ├─────────────────────────────────────────────────────┤
 │  共用模組層（lib/）                                  │
-│  · 雙鏈設定、artifact 讀取、統計工具、CLI 參數解析   │
+│  · 雙鏈設定、RPC、artifact、檢查點、統計、CLI 參數   │
 │  · 供 oracle / scripts / stress-test / ui 共用       │
 │  · 避免 chainId、RPC URL、Spearman 等邏輯多處重複    │
 └─────────────────────────────────────────────────────┘
@@ -69,16 +65,16 @@ Phase 3 — AI Validation & Execution
 
 ### 共用模組（`lib/`）
 
-為降低各層之間的耦合，原本分散在 `oracle.js`、`deploy.js`、`sender.js`、`tod-test.js`、`monitor.js`、`ui/app.js` 六個檔案中重複的邏輯（雙鏈設定、artifact 讀取、Spearman 統計、CLI 參數解析）已抽成單一事實來源：
+| 模組 | 職責 |
+|------|------|
+| `lib/chains.js` | 雙鏈 RPC URL、邏輯 chainId、build artifact 路徑 |
+| `lib/rpc.js` | Provider、送交易並等 receipt、事件解析與區塊游標輪詢 |
+| `lib/checkpoint.js` | Oracle 回補檢查點 |
+| `lib/contractArtifact.js` | 讀取 build artifact 並建立 ethers Contract |
+| `lib/statsUtils.js` | 排名、Spearman、分組、Excel 表頭樣式 |
+| `lib/cliArgs.js` | `--key value` 參數解析 |
 
-| 模組 | 職責 | 取代的重複邏輯 |
-|------|------|----------------|
-| `lib/chains.js` | 雙鏈 RPC URL、邏輯 chainId、build artifact 路徑 | 5 處硬編碼的 `"8545"` / `"8546"` |
-| `lib/contractArtifact.js` | 讀取 `build/chain*/BridgeNode.json` 並建立 web3 Contract | 4 處幾乎相同的讀檔+取地址邏輯 |
-| `lib/statsUtils.js` | Spearman 相關係數、排名、Excel 表頭樣式 | report-generator / tod-report-generator / tod-test 三份重複實作 |
-| `lib/cliArgs.js` | `--key value` 參數解析 | sender.js / tod-test.js 各自的 `parseArgs` |
-
-`ui/server.js` 新增 `GET /api/chains`，讓瀏覽器端的 `ui/app.js` 改為向伺服器取得邏輯 chainId，不再把 `"8545"` / `"8546"` 寫死在前端程式碼中。
+安全檢測與壓力測試結果見 [SECURITY_AUDIT.md](SECURITY_AUDIT.md)。
 
 ---
 
@@ -160,40 +156,19 @@ AI Agent (Claude Code CLI)
 
 ## 測試
 
-合約層（BridgeNode.sol）有 Hardhat 單元測試，覆蓋 TOD 排序、front-running 防護、OCC version 衝突、雙向轉帳：
-
 ```bash
 npm test
-# 或
-npx hardhat test
 ```
 
-```
-BridgeNode (AO4C)
-  Phase 1+2: commit → reveal
-    ✔ assigns strictly increasing seqNo in call order (TOD protection)
-    ✔ rejects reveal with wrong amount/salt (front-running protection)
-    ✔ rejects reveal from a different sender than the committer
-    ✔ rejects double reveal
-  Phase 3: validateAndExecute (oracle-driven)
-    ✔ commits and increments globalVersion when the oracle reports no conflict
-    ✔ aborts and refunds the sender when the oracle reports a conflict
-    ✔ aborts on stale expectedVersion even when the oracle reports no conflict (OCC last line of defense)
-    ✔ rejects validateAndExecute from a non-oracle caller
-  Cross-chain transfer
-    ✔ transfers ETH to the recipient on the destination chain
-    ✔ rejects executeTransfer for an unknown source chain
-
-  10 passing
-```
-
-Oracle / 壓測 / UI 屬於需要實際雙鏈環境的整合層，沒有獨立單元測試，改用 `bash scripts/status.sh` 與小規模 `bash scripts/auto-stress-test.sh 10 2 0.001` 做端到端驗證。
+32 項測試，涵蓋合約（排序、押金上限、OCC 衝突、批次冪等、退款、拒收款合約、流動性分帳）、
+衝突偵測、批次管線（飢餓、重試、AI 失敗與不阻塞）、AI 回覆驗證、統計函數與 UI 伺服器防護。
 
 ---
 
 ## 壓力測試
 
 ```bash
+# 需先啟動雙鏈與 Oracle
 # 語法：bash scripts/auto-stress-test.sh [秒數] [併發數] [每筆ETH]
 bash scripts/auto-stress-test.sh 60 10 0.001
 
@@ -201,7 +176,9 @@ bash scripts/auto-stress-test.sh 60 10 0.001
 bash scripts/auto-stress-test.sh
 ```
 
-每筆交易使用 **1~100 Gwei 之間的隨機 gasPrice**，用以模擬礦工依 gas 優先排序的 TOD 場景。測試完成後可在報表中驗證 seqNo 與 gasPrice 是否獨立（即 AO4C 的 TOD 防護是否成立）。
+壓測量測完整流程（commit → reveal → 結算 → 目標鏈放款），使用 account[1..199]（account[0] 保留給 Oracle）。
+預設每筆等放款完成才結束；直接執行 `node stress-test/sender.js --wait false` 可只管送單。
+每筆交易使用 **10~109 Gwei 的隨機 gasPrice**。
 
 > TOD 防護實驗（`tod-test.js`）使用 **5~200 Gwei 隨機不重複 gasPrice**，批次內每筆 gas 各異，以最大化排名多樣性，確保 Spearman 分析結果有效。
 
@@ -209,7 +186,7 @@ bash scripts/auto-stress-test.sh
 
 | 工作表 | 內容 |
 |--------|------|
-| **摘要 Summary** | TPS、延遲統計（P50/P95/P99）、OCC Abort 數量 |
+| **摘要 Summary** | TPS、延遲統計（P50/P95/P99）、放款數、端到端延遲、OCC Abort 數量 |
 | **交易明細 Detail** | 每筆交易的 seqNo、狀態、方向、延遲、**Gas (Gwei)** |
 | **每秒 TPS** | 逐秒吞吐量 |
 | **每分鐘 TPS（折線圖）** | 每分鐘成功交易數、平均 TPS、累計 TPS、**Gas 最小/最大/平均 (Gwei)** |
@@ -263,25 +240,21 @@ bash scripts/run-tod-test.sh 10 10 0.001 AB 0.7
 | `0.7` | 約 70% 交易觸發衝突 | 高衝突惡意攻擊模擬 |
 | `1.0` | 全部 sender 相同 | 最壞情況壓力測試 |
 
-> **注意：** Oracle 的批次視窗（`BATCH_WINDOW_MS`）設定為 **1500ms**，確保同一輪同時送出的 10 筆 reveal 全部落在同一批次讓 AI 審查。若視窗太短，事件會被拆成多個單筆批次，AI 就不會被呼叫。
+> **注意：** 同 sender 衝突由規則與合約判定，不依賴批次大小。若要讓 AI 審查所有交易，請設 `AI_MODE=always`（可視需要加大 `BATCH_WINDOW_MS`）。
 
-**關於 `[AI✘ ERROR]` 的影響：**
+**關於 `[AI✘ ERROR]`：** AI 逾時或回覆格式錯誤時，模糊案例依 `AI_FAIL_POLICY`（預設 `abort` 退款）處理。
 
-AI 呼叫逾時（timeout=60s）時 fallback 全部 commit，**不影響 TOD Spearman 分析結果**，原因是 seqNo 在 Phase 2 `revealOrder` 就已確定賦值，與 Phase 3 AI 判斷無關。逾時只影響 B 鏈是否收到 ETH，不影響 TOD 防護的統計數據。
-
-**B 鏈轉帳流程說明：**
-
-TOD 實驗方向 A→B 的完整流程：
+**轉帳流程（A→B）：**
 
 ```
-使用者 → commitOrder (A鏈)  →  A鏈合約餘額 ↑
-       → revealOrder (A鏈)  →  Oracle 收到事件
-       → AI 批次審查        →  無衝突 → commit / 有衝突 → abort+退款
-       → validateAndExecute (A鏈) → globalVersion++
-       → executeTransfer (B鏈)    → B鏈合約餘額 ↓，recipient 收到 ETH
+使用者 → commitOrder → revealOrder (A鏈)
+Oracle → validateBatch (A鏈)  → 衝突則退款
+       → executeTransferBatch (B鏈) → recipient 收到 ETH
 ```
 
-若同批次多筆同時 commit 讀到相同 `readVersion`，第一筆 validateAndExecute 成功後 `globalVersion++`，其餘筆 version 不符會被 abort 退款（OCC 正確行為）。
+同一 sender 在同一 `readVersion` 視窗內的多筆交易，只有第一筆會成功，其餘 abort 退款；不同 sender 之間互不影響。
+
+> **限制：** 本地 Hardhat 逐筆出塊、不依 gasPrice 排序，因此低 Spearman 係數不能證明可抵抗真實出塊者的排序攻擊。
 
 ### Excel 報表內容（TOD 實驗）
 
@@ -325,16 +298,15 @@ Spearman(gasPrice, seqNo) = ρ
 ### AI Agent 衝突判定
 
 ```
-[AI▶ START] 批次大小=3 seqNos=[5, 6, 7]          ← 送給 Claude CLI 前
-[AI✔ DONE ] 耗時=1234ms commit=2 abort=1 ...      ← Claude 判定完成（timeout 上限 60s）
-[AI✘ ERROR] 耗時=60001ms err=claude CLI failed ... ← CLI 逾時（保守全 commit）
-[AI- SKIP ] 單筆交易(seqNo=8) 不需 AI 判斷        ← 單筆直接 commit
+[AI▶ START] 批次大小=2 seqNos=[5, 0]               ← 模糊案例送審
+[AI✔ DONE ] 耗時=5518ms commit=1 abort=1 ...        ← 判定完成
+[AI✘ ERROR] ... → 依 AI_FAIL_POLICY=abort 處理      ← 逾時或回覆無效
 ```
 
 ### 統計列
 
 ```
-[統計] Revealed:N  Committed:N  Aborted:N  Pending:N  TPS:N.NNN  Time:Ns
+[統計] Revealed:N  Committed:N  Released:N  Aborted:N  Pending:N  TPS:N.NNN  Time:Ns
 ```
 
 每 10 秒輸出一次快照，包含 AI 批次/衝突/錯誤詳細數字：
@@ -353,10 +325,19 @@ Oracle 將每次 AI 判定結果寫入 `logs/ai-decisions.jsonl`（JSON Lines �
 
 修改 Oracle 相關設定後，需重啟 Oracle 才能生效。關鍵參數：
 
-| 檔案 | 參數 | 預設值 | 說明 |
-|------|------|--------|------|
-| `oracle/occExecutor.js` | `BATCH_WINDOW_MS` | 1500 | 等待同輪 reveal 聚集的視窗（ms） |
-| `oracle/aiConflictAgent.js` | `TIMEOUT_MS` | 60000 | Claude CLI 判斷逾時上限（ms） |
+以環境變數或 `oracle/.env` 設定：
+
+| 變數 | 預設值 | 說明 |
+|------|--------|------|
+| `AI_MODE` | `ambiguous` | `ambiguous` 只審模糊案例 / `always` 全部審查 / `off` 停用 |
+| `AI_FAIL_POLICY` | `abort` | AI 失敗時模糊案例的處理：`abort` / `commit` |
+| `AI_TIMEOUT_MS` | 60000 | Claude CLI 逾時 |
+| `BATCH_WINDOW_MS` | 50 | 批次聚集視窗（自第一筆起算） |
+| `MAX_BATCH` | 100 | 單批上限 |
+| `ORACLE_ACCOUNT_INDEX` | 0 | Oracle 帳號（部署時需一致） |
+| `CLAUDE_BIN` | 自動尋找 | Claude CLI 執行檔路徑 |
+
+重啟後 Oracle 會依 `logs/oracle-checkpoint.json` 回補未完成的交易。
 
 ```bash
 # 重啟 Oracle（不重啟鏈）
@@ -384,15 +365,19 @@ crosschain/
 ├── contracts/
 │   └── BridgeNode.sol          # AO4C 核心合約（雙向對稱）
 ├── test/
-│   └── BridgeNode.test.js      # Hardhat 單元測試（TOD/衝突/雙花/雙向轉帳）
+│   ├── BridgeNode.test.js       # 合約測試
+│   └── oracle.test.js           # Oracle / AI / 統計 / UI 防護測試
 ├── lib/
 │   ├── chains.js                # 雙鏈設定單一事實來源（RPC URL、邏輯 chainId、build 路徑）
-│   ├── contractArtifact.js      # 讀取 build artifact + 建立 web3 Contract
+│   ├── rpc.js                   # RPC / 事件輪詢
+│   ├── checkpoint.js            # Oracle 回補檢查點
+│   ├── contractArtifact.js      # 讀取 build artifact + 建立 ethers Contract
 │   ├── statsUtils.js            # Spearman 相關係數 / 排名 / Excel 表頭樣式
 │   └── cliArgs.js               # `--key value` 參數解析
 ├── oracle/
 │   ├── oracle.js               # 雙向 Oracle 中繼
-│   ├── occExecutor.js          # OCC 批次執行器（寫入 AI 判定日誌）
+│   ├── occExecutor.js          # OCC 批次管線（寫入 AI 判定日誌）
+│   ├── conflictDetector.js     # 確定性衝突規則
 │   ├── aiConflictAgent.js      # Claude Code CLI AI Agent
 │   └── .env
 ├── ui/
@@ -432,13 +417,11 @@ A：檢查 Oracle log（`logs/oracle.log`），確認 Claude Code CLI 是否正�
 執行 `claude --output-format json -p "test"` 驗證 CLI 可用。
 
 **Q：監控看不到 `[AI▶ START]` / `[AI✔ DONE]` 訊息？**
-A：AI 判定只在批次大小 > 1 時觸發。單筆交易顯示 `[AI- SKIP]`。
-若完全沒有 AI 相關訊息，請確認 Oracle 正在執行（`bash scripts/status.sh`）
-並確認 `logs/ai-decisions.jsonl` 存在且有內容。
+A：預設只有規則無法判定的模糊案例（雙向等額對沖）才會呼叫 AI。
+若要審查所有交易請設 `AI_MODE=always`。
 
 **Q：Oracle log 出現 `AI agent unavailable` 或監控顯示 `[AI✘ ERROR]`？**
-A：Claude Code CLI 回應逾時或失敗，此時 OCC 保守處理為全部 commit，
-最後由合約的 version 驗證攔截真正的衝突。
+A：Claude Code CLI 回應逾時、失敗或格式無效，模糊案例依 `AI_FAIL_POLICY` 處理。
 
 **Q：壓力測試出現大量 `failed`？**
 A：通常是 Hardhat 本地鏈的 gas 或 nonce 問題。降低併發數：

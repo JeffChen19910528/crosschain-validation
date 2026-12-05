@@ -44,12 +44,8 @@ echo "[OK]  jq, lsof"
 
 echo ""
 echo "[Step 6] Checking npm packages..."
-PACKAGES=(hardhat web3 express ws dotenv axios exceljs dayjs p-limit)
-for pkg in "${PACKAGES[@]}"; do
-  node -e "require('$pkg')" 2>/dev/null && echo "[OK]  npm:$pkg" || { echo "[INSTALL] $pkg"; npm install "$pkg"; }
-done
-node -e "require('@nomicfoundation/hardhat-toolbox')" 2>/dev/null \
-  || npm install --save-dev @nomicfoundation/hardhat-toolbox
+# 依 package-lock.json 安裝固定版本
+npm ci
 
 echo ""
 echo "[Step 7] Checking Claude Code CLI (AI Agent)..."

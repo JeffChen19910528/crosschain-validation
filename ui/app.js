@@ -1,197 +1,202 @@
-let web3A, web3B;
-let nodeAContract, nodeBContract;
-let accountsA = [], accountsB = [];
+const MAX_HISTORY = 200;
+const chains = {};               // A / B -> { provider, contract, accounts }
 let chainIds = { A: "8545", B: "8546" };
 const txHistory = [];
+const pending = new Map();       // requestId -> { entry, contract, deadline }（單一輪詢器）
+let txCounter = 0;
+
+const $ = id => document.getElementById(id);
 
 async function init() {
   try {
-    web3A = new Web3("http://localhost:3000/rpc/chainA");
-    web3B = new Web3("http://localhost:3000/rpc/chainB");
+    const chainCfg = await fetch("/api/chains").then(r => r.json());
+    chainIds = { A: chainCfg.A.chainId, B: chainCfg.B.chainId };
 
-    const [artA, artB, chains] = await Promise.all([
-      fetch("/build/chainA/BridgeNode.json").then(r => r.json()),
-      fetch("/build/chainB/BridgeNode.json").then(r => r.json()),
-      fetch("/api/chains").then(r => r.json()),
-    ]);
-    chainIds = { A: chains.A.chainId, B: chains.B.chainId };
+    for (const label of ["A", "B"]) {
+      const art = await fetch(`/build/chain${label}/BridgeNode.json`).then(r => {
+        if (!r.ok) throw new Error("合約尚未部署，請先執行 start-chains.sh");
+        return r.json();
+      });
+      const address = Object.values(art.networks).pop().address;
+      const provider = new ethers.JsonRpcProvider(`${location.origin}/rpc/chain${label}`, undefined, { cacheTimeout: -1, batchMaxCount: 10 });
+      provider.pollingInterval = 250;
+      chains[label] = {
+        provider,
+        contract: new ethers.Contract(address, art.abi, provider),
+        accounts: await provider.send("eth_accounts", []),
+      };
+      $(`addr${label}`).textContent = address;
+    }
 
-    const netIdsA = Object.keys(artA.networks);
-    const netIdsB = Object.keys(artB.networks);
-    if (!netIdsA.length || !netIdsB.length) throw new Error("合約尚未部署，請先執行 start-chains.sh");
-
-    const addrA = artA.networks[netIdsA[netIdsA.length - 1]].address;
-    const addrB = artB.networks[netIdsB[netIdsB.length - 1]].address;
-
-    nodeAContract = new web3A.eth.Contract(artA.abi, addrA);
-    nodeBContract = new web3B.eth.Contract(artB.abi, addrB);
-
-    document.getElementById("addrA").textContent = addrA;
-    document.getElementById("addrB").textContent = addrB;
-
-    accountsA = await web3A.eth.getAccounts();
-    accountsB = await web3B.eth.getAccounts();
     updateSelects();
     await refreshAll();
     setStatus("idle", "就緒，等待操作...");
+    setInterval(pollPending, 1000);
   } catch (err) {
     setStatus("error", `初始化失敗：${err.message}`);
   }
 }
 
+// account[0] 保留給 Oracle，不列為發送帳號
+function fillAccounts(select, accounts, first) {
+  select.replaceChildren(...accounts.slice(first, 20).map((a, i) => new Option(`account[${i + first}] ${a.slice(0, 8)}...`, a)));
+}
+
 function updateSelects() {
-  const dir   = document.getElementById("directionSelect").value;
-  const isAB  = dir === "AB";
-  const sAccs = isAB ? accountsA : accountsB;
-  const rAccs = isAB ? accountsB : accountsA;
-  document.getElementById("senderSelect").innerHTML    = sAccs.map((a, i) => `<option value="${a}">account[${i}] ${a.slice(0,8)}...</option>`).join("");
-  document.getElementById("recipientSelect").innerHTML = rAccs.map((a, i) => `<option value="${a}">account[${i}] ${a.slice(0,8)}...</option>`).join("");
+  if (!chains.A || !chains.B) return;
+  const isAB = $("directionSelect").value === "AB";
+  fillAccounts($("senderSelect"), chains[isAB ? "A" : "B"].accounts, 1);
+  fillAccounts($("recipientSelect"), chains[isAB ? "B" : "A"].accounts, 0);
 }
 
 async function refreshAll() {
   try {
-    const [balA, balB, verA, verB, seqA, seqB, accBalA, accBalB] = await Promise.all([
-      nodeAContract.methods.getBalance().call(),
-      nodeBContract.methods.getBalance().call(),
-      nodeAContract.methods.globalVersion().call(),
-      nodeBContract.methods.globalVersion().call(),
-      nodeAContract.methods.nextSeqNo().call(),
-      nodeBContract.methods.nextSeqNo().call(),
-      accountsA.length ? web3A.eth.getBalance(accountsA[0]) : Promise.resolve("0"),
-      accountsB.length ? web3B.eth.getBalance(accountsB[0]) : Promise.resolve("0"),
-    ]);
-    const fmt = (w, w3) => parseFloat(w3.utils.fromWei(w.toString(), "ether")).toFixed(4) + " ETH";
-    document.getElementById("balA").textContent    = fmt(balA, web3A);
-    document.getElementById("balB").textContent    = fmt(balB, web3B);
-    document.getElementById("verA").textContent    = verA.toString();
-    document.getElementById("verB").textContent    = verB.toString();
-    document.getElementById("seqA").textContent    = seqA.toString();
-    document.getElementById("seqB").textContent    = seqB.toString();
-    document.getElementById("accBalA").textContent = fmt(accBalA, web3A);
-    document.getElementById("accBalB").textContent = fmt(accBalB, web3B);
+    await Promise.all(["A", "B"].map(async label => {
+      const { provider, contract, accounts } = chains[label];
+      const [bal, ver, seq, accBal] = await Promise.all([
+        contract.getBalance(), contract.globalVersion(), contract.nextSeqNo(), provider.getBalance(accounts[0]),
+      ]);
+      const fmt = wei => parseFloat(ethers.formatEther(wei)).toFixed(4) + " ETH";
+      $(`bal${label}`).textContent    = fmt(bal);
+      $(`ver${label}`).textContent    = ver.toString();
+      $(`seq${label}`).textContent    = seq.toString();
+      $(`accBal${label}`).textContent = fmt(accBal);
+    }));
   } catch (err) {
     console.error("[UI] refresh error:", err.message);
   }
 }
 
+function addHistory(entry) {
+  txHistory.unshift({ index: ++txCounter, timestamp: new Date().toLocaleString("zh-TW"), ...entry });
+  if (txHistory.length > MAX_HISTORY) txHistory.pop();
+  renderTable();
+  return txHistory[0];
+}
+
 async function sendTx() {
-  const dir       = document.getElementById("directionSelect").value;
-  const sender    = document.getElementById("senderSelect").value;
-  const recipient = document.getElementById("recipientSelect").value;
-  const amountEth = document.getElementById("amountInput").value;
-  if (!sender || !recipient || !amountEth) { setStatus("error", "請填寫所有欄位"); return; }
+  const dir       = $("directionSelect").value;
+  const sender    = $("senderSelect").value;
+  const recipient = $("recipientSelect").value;
+  const amountEth = $("amountInput").value;
+  if (!sender || !recipient || !(Number(amountEth) > 0)) { setStatus("error", "請填寫所有欄位（金額需大於 0）"); return; }
 
-  const isAB     = dir === "AB";
-  const srcWeb3  = isAB ? web3A : web3B;
-  const srcContract = isAB ? nodeAContract : nodeBContract;
-
-  // 使用邏輯 ID（與 lib/chains.js 一致），不讀 eth_chainId
-  const dstChainId = isAB ? chainIds.B : chainIds.A;
-
-  const btn = document.getElementById("sendBtn");
-  btn.disabled = true;
-
-  const amount = srcWeb3.utils.toWei(amountEth, "ether");
-  const salt   = srcWeb3.utils.randomHex(32);
-  const blindedAmount = srcWeb3.utils.soliditySha3(
-    { type: "uint256", value: amount },
-    { type: "bytes32", value: salt }
-  );
+  const isAB = dir === "AB";
+  const src  = chains[isAB ? "A" : "B"];
+  $("sendBtn").disabled = true;
 
   const t0 = Date.now();
   try {
-    // Phase 1: Commit
-    setStatus("pending", '<span class="spinner"></span> Phase 1: 送出 Commit（隱藏金額）...');
-    const tx1 = await srcContract.methods
-      .commitOrder(blindedAmount, recipient, dstChainId)
-      .send({ from: sender, value: amount, gas: 200000 });
+    const amount  = ethers.parseEther(amountEth);
+    const salt    = ethers.hexlify(ethers.randomBytes(32));
+    const blinded = ethers.solidityPackedKeccak256(["uint256", "uint256"], [amount, salt]);
+    const contract = src.contract.connect(await src.provider.getSigner(sender));
 
-    const requestId = tx1.events?.OrderCommitted?.returnValues?.requestId;
-    setStatus("pending", `<span class="spinner"></span> Phase 2: Reveal 金額（requestId: ${requestId?.slice(0,10)}...）`);
+    setStatus("pending", "Phase 1: 送出 Commit...", true);
+    const r1 = await (await contract.commitOrder(blinded, recipient, chainIds[isAB ? "B" : "A"], { value: amount })).wait();
+    const requestId = findEvent(src.contract, r1, "OrderCommitted").args.requestId;
 
-    // Phase 2: Reveal（自動執行）
-    const tx2 = await srcContract.methods
-      .revealOrder(requestId, amount, salt)
-      .send({ from: sender, gas: 200000 });
+    setStatus("pending", `Phase 2: Reveal 金額（requestId: ${requestId.slice(0, 10)}...）`, true);
+    const r2 = await (await contract.revealOrder(requestId, amount, salt)).wait();
+    const seqNo = findEvent(src.contract, r2, "OrderRevealed").args.seqNo.toString();
 
-    const seqNo   = tx2.events?.OrderRevealed?.returnValues?.seqNo;
-    const latency = Date.now() - t0;
-
-    txHistory.unshift({
-      index: txHistory.length + 1,
-      dir: dir,
-      seqNo: seqNo?.toString() || "—",
-      status: "pending", // 等待 Oracle Phase 3
-      sender, recipient, amount: amountEth,
-      txHash: tx2.transactionHash,
-      timestamp: new Date().toLocaleString("zh-TW"),
-      latency, requestId,
-    });
-
-    setStatus("success", `Phase 1+2 完成！SeqNo=${seqNo} | 等待 Oracle Phase 3 驗證...`);
-    renderTable();
-
-    // 訂閱 Phase 3 結果（OrderExecuted 或 OrderAborted）
-    watchPhase3(requestId, isAB, seqNo);
+    const entry = addHistory({ dir, seqNo, status: "pending", sender, recipient, amount: amountEth, txHash: r2.hash });
+    pending.set(requestId, { entry, contract: src.contract, deadline: Date.now() + 120000 });
+    setStatus("success", `Phase 1+2 完成（${Date.now() - t0}ms）SeqNo=${seqNo} | 等待 Oracle Phase 3 驗證...`);
     await refreshAll();
   } catch (err) {
-    txHistory.unshift({
-      index: txHistory.length + 1, dir, seqNo: "—", status: "failed",
-      sender, recipient, amount: amountEth, txHash: "—",
-      timestamp: new Date().toLocaleString("zh-TW"), latency: Date.now() - t0,
-    });
-    setStatus("error", `交易失敗：${err.message.slice(0, 120)}`);
-    renderTable();
+    addHistory({ dir, seqNo: "—", status: "failed", sender, recipient, amount: amountEth, txHash: "—" });
+    setStatus("error", `交易失敗：${String(err.shortMessage || err.message).slice(0, 120)}`);
   } finally {
-    btn.disabled = false;
+    $("sendBtn").disabled = false;
   }
 }
 
-function watchPhase3(requestId, isAB, seqNo) {
-  const srcContract = isAB ? nodeAContract : nodeBContract;
-  const checkInterval = setInterval(async () => {
-    try {
-      const rec = await srcContract.methods.getRecord(requestId).call();
-      const entry = txHistory.find(t => t.requestId === requestId);
-      if (!entry) { clearInterval(checkInterval); return; }
+function findEvent(contract, receipt, name) {
+  for (const log of receipt.logs) {
+    const parsed = contract.interface.parseLog(log);
+    if (parsed && parsed.name === name) return parsed;
+  }
+  throw new Error(`找不到事件 ${name}`);
+}
 
+let polling = false;
+async function pollPending() {
+  if (polling || !pending.size) return;
+  polling = true;
+  let changed = false;
+  try {
+    for (const [requestId, { entry, contract, deadline }] of pending) {
+      const rec = await contract.getRecord(requestId);
       if (rec.executed) {
         entry.status = "success";
-        setStatus("success", `Phase 3 完成！SeqNo=${seqNo} 交易已 Commit`);
-        renderTable(); refreshAll();
-        clearInterval(checkInterval);
+        setStatus("success", `Phase 3 完成！SeqNo=${entry.seqNo} 交易已 Commit`);
       } else if (rec.aborted) {
         entry.status = "abort";
-        setStatus("abort", `Phase 3：SeqNo=${seqNo} 被 Abort（AI Agent 判定衝突或 Version 衝突）`);
-        renderTable(); refreshAll();
-        clearInterval(checkInterval);
-      }
-    } catch (_) {}
-  }, 1000);
-  setTimeout(() => clearInterval(checkInterval), 60000);
+        setStatus("abort", `Phase 3：SeqNo=${entry.seqNo} 被 Abort，款項已退回`);
+      } else if (Date.now() < deadline) continue;
+      pending.delete(requestId);
+      changed = true;
+    }
+  } catch (err) {
+    console.error("[UI] poll error:", err.message);
+  } finally {
+    polling = false;
+  }
+  if (changed) { renderTable(); refreshAll(); }
 }
 
+function cell(text, className) {
+  const td = document.createElement("td");
+  td.textContent = text;
+  if (className) td.className = className;
+  return td;
+}
+
+function badge(text, className) {
+  const td = document.createElement("td");
+  const span = document.createElement("span");
+  span.textContent = text;
+  span.className = className;
+  td.append(span);
+  return td;
+}
+
+// 一律以 textContent 輸出，避免 XSS
 function renderTable() {
-  const tbody = document.getElementById("txTableBody");
-  if (!txHistory.length) { tbody.innerHTML = '<tr><td colspan="9" class="empty-state">尚無交易記錄</td></tr>'; return; }
-  tbody.innerHTML = txHistory.map(r => `
-    <tr>
-      <td>${r.index}</td>
-      <td><span class="dir-badge dir-${r.dir.toLowerCase()}">${r.dir === "AB" ? "A→B" : "B→A"}</span></td>
-      <td>${r.seqNo}</td>
-      <td><span class="pill pill-${r.status}">${r.status}</span></td>
-      <td class="hash">${r.sender.slice(0,8)}...</td>
-      <td class="hash">${r.recipient.slice(0,8)}...</td>
-      <td>${r.amount} ETH</td>
-      <td class="hash">${r.txHash !== "—" ? r.txHash.slice(0,16) + "..." : "—"}</td>
-      <td>${r.timestamp}</td>
-    </tr>
-  `).join("");
+  if (!txHistory.length) return;
+  $("txTableBody").replaceChildren(...txHistory.map(r => {
+    const tr = document.createElement("tr");
+    tr.append(
+      cell(r.index),
+      badge(r.dir === "AB" ? "A→B" : "B→A", `dir-badge dir-${r.dir.toLowerCase()}`),
+      cell(r.seqNo),
+      badge(r.status, `pill pill-${r.status}`),
+      cell(r.sender.slice(0, 8) + "...", "hash"),
+      cell(r.recipient.slice(0, 8) + "...", "hash"),
+      cell(`${r.amount} ETH`),
+      cell(r.txHash !== "—" ? r.txHash.slice(0, 16) + "..." : "—", "hash"),
+      cell(r.timestamp),
+    );
+    return tr;
+  }));
 }
 
-function setStatus(type, html) {
-  document.getElementById("statusBar").className = `status-bar status-${type}`;
-  document.getElementById("statusText").innerHTML = html;
+function setStatus(type, text, busy = false) {
+  $("statusBar").className = `status-bar status-${type}`;
+  const parts = [text];
+  if (busy) {
+    const spinner = document.createElement("span");
+    spinner.className = "spinner";
+    parts.unshift(spinner, " ");
+  }
+  $("statusText").replaceChildren(...parts);
 }
 
-window.addEventListener("DOMContentLoaded", init);
+window.addEventListener("DOMContentLoaded", () => {
+  $("directionSelect").addEventListener("change", updateSelects);
+  $("sendBtn").addEventListener("click", sendTx);
+  $("refreshBtn").addEventListener("click", refreshAll);
+  $("renderBtn").addEventListener("click", renderTable);
+  init();
+});

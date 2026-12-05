@@ -10,6 +10,9 @@ class ReportGenerator {
     workbook.creator = "AO4C CrossChain Lab";
     workbook.created = new Date();
 
+    // 延遲只需過濾、排序一次
+    const latencies = results.filter(r => r.status === "revealed").map(r => r.latency).sort((a, b) => a - b);
+
     // Sheet 1: 摘要
     const s1 = workbook.addWorksheet("摘要 Summary");
     s1.columns = [{ header: "項目", key: "key", width: 35 }, { header: "數值", key: "value", width: 30 }];
@@ -25,10 +28,15 @@ class ReportGenerator {
       { key: "OCC Abort 數（AI判定衝突）", value: summary.occAbort || 0 },
       { key: "Phase1+2 成功率 (%)",        value: ((summary.success / summary.totalTx) * 100).toFixed(2) },
       { key: "平均吞吐量 TPS (Phase1+2)",  value: summary.tps },
-      { key: "平均延遲 (ms)",              value: this._avg(results) },
-      { key: "P50 延遲 (ms)",              value: this._pct(results, 50) },
-      { key: "P95 延遲 (ms)",              value: this._pct(results, 95) },
-      { key: "P99 延遲 (ms)",              value: this._pct(results, 99) },
+      { key: "放款完成數 (Phase3)",        value: summary.released ?? "—" },
+      { key: "未結算數",                   value: summary.unsettled ?? "—" },
+      { key: "端到端吞吐量 TPS",           value: summary.settledTps ?? "—" },
+      { key: "端到端延遲 P50 (ms)",        value: summary.e2eP50 ?? "—" },
+      { key: "端到端延遲 P95 (ms)",        value: summary.e2eP95 ?? "—" },
+      { key: "平均延遲 (ms)",              value: this._avg(latencies) },
+      { key: "P50 延遲 (ms)",              value: this._pct(latencies, 50) },
+      { key: "P95 延遲 (ms)",              value: this._pct(latencies, 95) },
+      { key: "P99 延遲 (ms)",              value: this._pct(latencies, 99) },
     ]);
     styleHeader(s1);
 
@@ -40,6 +48,8 @@ class ReportGenerator {
       { header: "SeqNo",       key: "seqNo",     width: 10 },
       { header: "時間戳",      key: "timestamp", width: 26 },
       { header: "狀態",        key: "status",    width: 12 },
+      { header: "Phase3",      key: "settlement", width: 12 },
+      { header: "端到端 ms",   key: "settleMs",  width: 12 },
       { header: "Gas (Gwei)",  key: "gasGwei",   width: 14 },
       { header: "發送地址",    key: "sender",    width: 44 },
       { header: "接收地址",    key: "recipient", width: 44 },
@@ -119,13 +129,11 @@ class ReportGenerator {
     return filepath;
   }
 
-  _avg(results) {
-    const ok = results.filter(r => r.status === "revealed");
-    return ok.length ? Math.round(ok.reduce((s, r) => s + r.latency, 0) / ok.length) : 0;
+  _avg(sorted) {
+    return sorted.length ? Math.round(sorted.reduce((s, v) => s + v, 0) / sorted.length) : 0;
   }
-  _pct(results, p) {
-    const ok = results.filter(r => r.status === "revealed").map(r => r.latency).sort((a, b) => a - b);
-    return ok.length ? ok[Math.max(0, Math.ceil((p / 100) * ok.length) - 1)] : 0;
+  _pct(sorted, p) {
+    return sorted.length ? sorted[Math.max(0, Math.ceil((p / 100) * sorted.length) - 1)] : 0;
   }
 
   _tpsBySecond(results) {
@@ -169,8 +177,8 @@ class ReportGenerator {
         cumTotal   += v.total;
         const elapsed = (parseInt(min) + 1) * 60;
         const gasVals = v.gasValues;
-        const minGas  = gasVals.length ? Math.min(...gasVals) : "—";
-        const maxGas  = gasVals.length ? Math.max(...gasVals) : "—";
+        const minGas  = gasVals.length ? gasVals.reduce((m, g) => Math.min(m, g), Infinity) : "—";
+        const maxGas  = gasVals.length ? gasVals.reduce((m, g) => Math.max(m, g), -Infinity) : "—";
         const avgGas  = gasVals.length ? (gasVals.reduce((s, g) => s + g, 0) / gasVals.length).toFixed(1) : "—";
         return {
           minute:     parseInt(min) + 1,

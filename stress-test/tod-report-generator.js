@@ -11,7 +11,7 @@ const ExcelJS = require("exceljs");
 const dayjs   = require("dayjs");
 const path    = require("path");
 const fs      = require("fs");
-const { spearman, getRanks, styleHeader } = require("../lib/statsUtils");
+const { spearman, getRanks, groupBy, styleHeader } = require("../lib/statsUtils");
 
 class TodReportGenerator {
   async generate(results, summary) {
@@ -57,7 +57,7 @@ class TodReportGenerator {
       { key: "Spearman(txIndex, seqNo)",         value: spearmanTxSeq.toFixed(6) },
       { key: "─────────────────────────────",   value: "─────────────────────" },
       { key: "TOD 防護結論",                     value: todProtected ? "✓ PROTECTED（|ρ| < 0.3）" : "⚠ REVIEW NEEDED（|ρ| >= 0.3）" },
-      { key: "說明",                              value: "seqNo 由 EVM 執行序決定，與 gasPrice 無統計相關性，證明 TOD 防護有效" },
+      { key: "說明",                              value: "seqNo 由 EVM 執行序決定。注意：本地 Hardhat 逐筆出塊、不依 gasPrice 排序，此結果不能證明可抵抗真實出塊者的排序攻擊" },
     ]);
     styleHeader(s1, "FF1a3a5c");
 
@@ -142,9 +142,12 @@ class TodReportGenerator {
       { header: "ρ(txIndex, seqNo)",         key: "rhoTS",    width: 20 },
       { header: "TOD防護",                   key: "protected",width: 12 },
     ];
-    const rounds = [...new Set(ok.map(r => r.round))].sort((a, b) => a - b);
+    // 單次分組，避免每輪重新掃描全部結果（O(輪數 × n) → O(n)）
+    const okByRound  = groupBy(ok, r => r.round);
+    const allByRound = groupBy(results, r => r.round);
+    const rounds = [...okByRound.keys()].sort((a, b) => a - b);
     rounds.forEach(rn => {
-      const rData = ok.filter(r => r.round === rn);
+      const rData = okByRound.get(rn);
       const rhoGS = spearman(rData.map(r => parseInt(r.gasPrice)), rData.map(r => r.seqNo));
       const rhoGT = spearman(rData.map(r => parseInt(r.gasPrice)), rData.map(r => r.revealTxIndex));
       const rhoTS = spearman(rData.map(r => r.revealTxIndex),      rData.map(r => r.seqNo));
@@ -175,8 +178,8 @@ class TodReportGenerator {
       { header: "修正率 (%)",             key: "correctedRate", width: 14 },
     ];
     rounds.forEach(rn => {
-      const rData    = ok.filter(r => r.round === rn);
-      const failed   = results.filter(r => r.round === rn && r.revealStatus !== "ok").length;
+      const rData    = okByRound.get(rn);
+      const failed   = allByRound.get(rn).length - rData.length;
       const rhoGS    = spearman(rData.map(r => parseInt(r.gasPrice)), rData.map(r => r.seqNo));
       const prot     = Math.abs(rhoGS) < 0.3 ? "✓" : "⚠";
       const rGas  = getRanks(rData.map(r => parseInt(r.gasPrice)), true);
@@ -219,7 +222,7 @@ class TodReportGenerator {
       { header: "累計 TPS",         key: "cumTps",    width: 12 },
     ];
     if (ok.length > 0 && ok[0].timestamp) {
-      const experimentStart = Math.min(...results.map(r => r.timestamp || Infinity));
+      const experimentStart = results.reduce((m, r) => Math.min(m, r.timestamp || Infinity), Infinity);
       const byMinute = {};
       results.forEach(r => {
         if (!r.timestamp) return;

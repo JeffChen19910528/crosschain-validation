@@ -2,24 +2,30 @@
   "name": "ao4c-crosschain-lab",
   "version": "1.0.0",
   "scripts": {
-    "test":        "hardhat test",
+    "test": "hardhat test",
     "start:chains": "bash scripts/start-chains.sh",
-    "start:ui":    "bash scripts/start-ui.sh",
+    "start:ui": "bash scripts/start-ui.sh",
     "stress-test": "bash scripts/auto-stress-test.sh",
-    "oracle":      "node oracle/oracle.js"
+    "oracle": "node oracle/oracle.js"
   },
   "dependencies": {
-    "axios":   "^1.6.0",
-    "dayjs":   "^1.11.10",
-    "dotenv":  "^16.3.1",
+    "dayjs": "^1.11.23",
+    "dotenv": "^16.6.1",
+    "ethers": "^6.17.0",
     "exceljs": "^4.4.0",
-    "express": "^4.18.2",
-    "p-limit": "^3.1.0",
-    "web3":    "^4.3.0",
-    "ws":      "^8.16.0"
+    "express": "^4.22.3"
   },
   "devDependencies": {
-    "@nomicfoundation/hardhat-toolbox": "^4.0.0",
-    "hardhat": "^2.19.0"
+    "@nomicfoundation/hardhat-chai-matchers": "^2.1.0",
+    "@nomicfoundation/hardhat-ethers": "^3.1.0",
+    "chai": "^4.5.0",
+    "hardhat": "^2.28.6"
+  },
+  "overrides": {
+    "uuid": "^11.1.1",
+    "ws": "^8.23.1",
+    "tmp": "^0.2.6",
+    "serialize-javascript": "^7.0.5",
+    "cookie": "^0.7.2"
   }
 }

@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>AO4C Cross-Chain Lab</title>
-  <script src="/web3.min.js"></script>
+  <script src="/ethers.js"></script>
   <style>
     * { box-sizing: border-box; margin: 0; padding: 0; }
     body { font-family: 'Segoe UI', Arial, sans-serif; background: #0f172a; color: #e2e8f0; min-height: 100vh; }
@@ -89,7 +89,7 @@
       <div class="form-row-3">
         <div>
           <label>方向</label>
-          <select id="directionSelect" onchange="updateSelects()">
+          <select id="directionSelect">
             <option value="AB">Chain A → Chain B</option>
             <option value="BA">Chain B → Chain A</option>
           </select>
@@ -100,8 +100,8 @@
       <div class="form-row">
         <div><label>金額 (ETH)</label><input type="number" id="amountInput" value="0.01" min="0.001" step="0.001" /></div>
         <div style="display:flex; align-items:flex-end; gap:12px;">
-          <button class="btn btn-primary" id="sendBtn" onclick="sendTx()">Phase 1: Commit</button>
-          <button class="btn btn-secondary" onclick="refreshAll()">刷新</button>
+          <button class="btn btn-primary" id="sendBtn">Phase 1: Commit</button>
+          <button class="btn btn-secondary" id="refreshBtn">刷新</button>
         </div>
       </div>
       <div class="status-bar status-idle" id="statusBar">
@@ -110,7 +110,7 @@
     </div>
 
     <div class="card">
-      <h2>交易記錄 <button class="btn btn-secondary" style="float:right;padding:6px 14px;font-size:0.8rem;" onclick="renderTable()">刷新</button></h2>
+      <h2>交易記錄 <button class="btn btn-secondary" style="float:right;padding:6px 14px;font-size:0.8rem;" id="renderBtn">刷新</button></h2>
       <div style="overflow-x:auto; margin-top:16px;">
         <table>
           <thead>
